@@ -118,9 +118,9 @@ pub fn plan_volume_resolutions(
             scale_x: scales[0] as u32,
             scale_y: scales[1] as u32,
             scale_z: scales[2] as u32,
-            size_x: (base[0] / scales[0]).max(1),
-            size_y: (base[1] / scales[1]).max(1),
-            size_z: (base[2] / scales[2]).max(1),
+            size_x: base[0].div_ceil(scales[0]),
+            size_y: base[1].div_ceil(scales[1]),
+            size_z: base[2].div_ceil(scales[2]),
             source: ResolutionSource::Generated,
         });
         if explicit_levels.is_some_and(|count| levels.len() >= count)
@@ -128,31 +128,32 @@ pub fn plan_volume_resolutions(
                 && base
                     .iter()
                     .zip(scales)
-                    .all(|(&size, scale)| (size / scale).max(1) <= target)
+                    .all(|(&size, scale)| size.div_ceil(scale) <= target)
                 && levels.last().is_some_and(|level| {
                     level.size_x * level.size_y * level.size_z <= MAX_COARSEST_VOLUME_VOXELS
                 }))
             || base
                 .iter()
                 .zip(scales)
-                .all(|(&size, scale)| size / scale <= 1)
+                .all(|(&size, scale)| size.div_ceil(scale) <= 1)
         {
             break;
         }
         let effective = std::array::from_fn::<_, 3, _>(|axis| spacing[axis] * scales[axis] as f64);
         let coarsest = effective.iter().copied().fold(0.0_f64, f64::max);
-        let xy_can_coarsen = (base[0] / scales[0] > 1 || base[1] / scales[1] > 1)
+        let xy_can_coarsen = (base[0].div_ceil(scales[0]) > 1 || base[1].div_ceil(scales[1]) > 1)
             && effective[0].max(effective[1]) * 2.0 <= coarsest * 1.05;
-        let z_can_coarsen = base[2] / scales[2] > 1 && effective[2] * 2.0 <= coarsest * 1.05;
+        let z_can_coarsen =
+            base[2].div_ceil(scales[2]) > 1 && effective[2] * 2.0 <= coarsest * 1.05;
         let any = xy_can_coarsen || z_can_coarsen;
         if xy_can_coarsen || !any {
             for axis in 0..2 {
-                if base[axis] / scales[axis] > 1 {
+                if base[axis].div_ceil(scales[axis]) > 1 {
                     scales[axis] = scales[axis].saturating_mul(2);
                 }
             }
         }
-        if base[2] / scales[2] > 1 && (z_can_coarsen || !any) {
+        if base[2].div_ceil(scales[2]) > 1 && (z_can_coarsen || !any) {
             scales[2] = scales[2].saturating_mul(2);
         }
     }
@@ -177,6 +178,36 @@ pub fn source_resolution_level(
         size_y: size_y.max(1),
         source: ResolutionSource::Source(source_resolution),
     }
+}
+
+/// Keep every native source level, then add only generated levels that are
+/// strictly coarser in at least one spatial axis than the last level kept.
+///
+/// A source pyramid can stop before its coarsest level is small enough for a
+/// whole-volume viewer.  The generated plan is expressed relative to level
+/// zero, so its scale factors remain valid when appended after native levels.
+pub fn extend_source_volume_resolutions(
+    mut source_levels: Vec<ResolutionLevel>,
+    generated_levels: Vec<ResolutionLevel>,
+) -> Vec<ResolutionLevel> {
+    for mut candidate in generated_levels {
+        let Some(last) = source_levels.last() else {
+            candidate.index = 0;
+            source_levels.push(candidate);
+            continue;
+        };
+        let no_larger = candidate.size_x <= last.size_x
+            && candidate.size_y <= last.size_y
+            && candidate.size_z <= last.size_z;
+        let strictly_coarser = candidate.size_x < last.size_x
+            || candidate.size_y < last.size_y
+            || candidate.size_z < last.size_z;
+        if no_larger && strictly_coarser {
+            candidate.index = source_levels.len();
+            source_levels.push(candidate);
+        }
+    }
+    source_levels
 }
 
 fn rounded_scale(base: usize, level: usize) -> u32 {
@@ -225,6 +256,41 @@ mod tests {
     }
 
     #[test]
+    fn short_native_volume_pyramid_is_extended_to_the_generated_overview() {
+        let mut native = vec![
+            source_resolution_level(0, 0, 512, 512, 512, 512),
+            source_resolution_level(1, 1, 512, 512, 256, 256),
+        ];
+        for level in &mut native {
+            level.size_z = 115;
+        }
+        let generated = plan_volume_resolutions(
+            512,
+            512,
+            115,
+            [2.157918643757774, 2.157918643757774, 5.0],
+            ResolutionPolicy::TargetMinSize(256),
+            1,
+        );
+        let levels = extend_source_volume_resolutions(native, generated);
+        assert_eq!(
+            levels
+                .iter()
+                .map(|level| ([level.size_z, level.size_y, level.size_x], level.source))
+                .collect::<Vec<_>>(),
+            vec![
+                ([115, 512, 512], ResolutionSource::Source(0)),
+                ([115, 256, 256], ResolutionSource::Source(1)),
+                ([58, 128, 128], ResolutionSource::Generated),
+            ]
+        );
+        assert_eq!(levels[2].index, 2);
+        assert!(
+            levels[2].size_x * levels[2].size_y * levels[2].size_z <= MAX_COARSEST_VOLUME_VOXELS
+        );
+    }
+
+    #[test]
     fn volume_levels_preserve_anisotropy_then_coarsen_all_axes() {
         let levels = plan_volume_resolutions(
             491,
@@ -246,10 +312,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 ([1, 1, 1], [750, 459, 491]),
-                ([1, 2, 2], [750, 229, 245]),
-                ([1, 4, 4], [750, 114, 122]),
-                ([2, 8, 8], [375, 57, 61]),
-                ([4, 16, 16], [187, 28, 30]),
+                ([1, 2, 2], [750, 230, 246]),
+                ([1, 4, 4], [750, 115, 123]),
+                ([2, 8, 8], [375, 58, 62]),
+                ([4, 16, 16], [188, 29, 31]),
             ]
         );
     }
@@ -273,9 +339,9 @@ mod tests {
             sizes,
             vec![
                 [625, 824, 811],
-                [312, 412, 405],
-                [156, 206, 202],
-                [78, 103, 101],
+                [313, 412, 406],
+                [157, 206, 203],
+                [79, 103, 102],
             ]
         );
         let coarsest = levels.last().unwrap();

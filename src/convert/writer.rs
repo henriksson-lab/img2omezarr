@@ -26,8 +26,8 @@ use crate::convert::metadata::{
     series_attributes, well_attributes, ChannelWindow, HcsImagePath,
 };
 use crate::convert::planner::{
-    plan_volume_resolutions, selected_series, source_resolution_level, ResolutionLevel,
-    ResolutionSource,
+    extend_source_volume_resolutions, plan_volume_resolutions, selected_series,
+    source_resolution_level, ResolutionLevel, ResolutionSource,
 };
 use crate::convert::positions::Placement;
 use crate::convert::progress::ProgressSink;
@@ -170,11 +170,15 @@ fn resolution_levels(
     settings: &ConversionSettings,
 ) -> anyhow::Result<Vec<ResolutionLevel>> {
     let resolution_count = source.resolution_count();
-    if matches!(
-        settings.resolution_policy,
-        ResolutionPolicy::ExistingOrTargetMinSize(_)
-    ) && resolution_count > 1
+    if resolution_count > 1
+        && matches!(
+            settings.resolution_policy,
+            ResolutionPolicy::ExistingOrTargetMinSize(_)
+        )
     {
+        let ResolutionPolicy::ExistingOrTargetMinSize(target) = settings.resolution_policy else {
+            unreachable!("resolution policy was matched above")
+        };
         let mut levels = Vec::with_capacity(resolution_count);
         for source_resolution in 0..resolution_count {
             source.set_resolution(source_resolution)?;
@@ -191,7 +195,18 @@ fn resolution_levels(
             levels.push(level);
         }
         source.set_resolution(0)?;
-        return Ok(levels);
+        let generated = plan_volume_resolutions(
+            base_meta.size_x as usize,
+            base_meta.size_y as usize,
+            base_meta.size_z.max(1) as usize,
+            crate::convert::metadata::physical_sizes_xyz(
+                ome.and_then(|ome| ome.images.get(series)),
+                base_meta,
+            ),
+            ResolutionPolicy::TargetMinSize(target),
+            1,
+        );
+        return Ok(extend_source_volume_resolutions(levels, generated));
     }
 
     let image = ome.and_then(|ome| ome.images.get(series));

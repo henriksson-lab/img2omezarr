@@ -135,6 +135,14 @@ fn set_positions_from_a_grid(version: NgffVersion, metadata: &str) {
     } else {
         "/multiscales/0/datasets/1/coordinateTransformations"
     };
+    // Replace the existing generated offset, rather than adding a second
+    // translation (NGFF permits at most one). This also tests foreign offsets.
+    document
+        .pointer_mut(pointer)
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| row["type"] != "translation");
     document
         .pointer_mut(pointer)
         .unwrap()
@@ -195,7 +203,7 @@ fn set_positions_from_a_grid(version: NgffVersion, metadata: &str) {
     );
     assert_eq!(
         translation(&multiscale, 1),
-        Some(json!([0.0, 0.0, 0.0, 0.0, 3.0]))
+        Some(json!([0.0, 0.0, 0.0, 0.25, 3.25]))
     );
 
     // replacing: a second run sets the new position, offsets still kept
@@ -380,7 +388,7 @@ fn convert_writes_ome_plane_positions() {
         );
         assert_eq!(
             translation(&multiscale, 1),
-            Some(json!([0.0, 0.0, 3.0, -20.0, 103.0]))
+            Some(json!([0.0, 0.0, 3.0, -19.75, 103.25]))
         );
         let provenance = &attrs["img2omezarr"]["positions"];
         assert_eq!(provenance["source"], "ome-plane");

@@ -192,8 +192,9 @@ pub fn series_attributes(
     channel_windows: Option<&[ChannelWindow]>,
 ) -> Value {
     let image = ome.and_then(|ome| ome.images.get(series_index));
-    // the tile position: the level-0 translation. The other levels carry no
-    // offset of their own relative to level 0, so they get the same one.
+    // Stage placement locates level zero. Generated block averages additionally
+    // locate sample zero at the centre of its level-zero averaging block.
+    // Reused source levels have an unknown sampling phase: do not guess it.
     let translation = placement
         .and_then(|placement| placement.translation)
         .map(|zyx| {
@@ -238,8 +239,26 @@ pub fn series_attributes(
                 })
                 .collect::<Vec<_>>();
             let mut transforms = vec![json!({ "type": "scale", "scale": scale })];
-            if let Some(translation) = &translation {
-                transforms.push(json!({ "type": "translation", "translation": translation }));
+            let mut level_translation =
+                translation.clone().unwrap_or_else(|| vec![0.0; axes.len()]);
+            if settings.downsampling == crate::convert::config::Downsampling::Average
+                && matches!(
+                    level.source,
+                    crate::convert::planner::ResolutionSource::Generated
+                )
+            {
+                for (index, axis) in axes.iter().enumerate() {
+                    let (factor, pitch) = match axis.name.as_str() {
+                        "x" => (level.scale_x, physical_size(image, meta, PhysicalAxis::X)),
+                        "y" => (level.scale_y, physical_size(image, meta, PhysicalAxis::Y)),
+                        "z" => (level.scale_z, physical_size(image, meta, PhysicalAxis::Z)),
+                        _ => continue,
+                    };
+                    level_translation[index] += (f64::from(factor) - 1.0) * pitch / 2.0;
+                }
+            }
+            if translation.is_some() || level_translation.iter().any(|value| *value != 0.0) {
+                transforms.push(json!({ "type": "translation", "translation": level_translation }));
             }
             json!({
                 "path": level.index.to_string(),
@@ -272,6 +291,8 @@ pub fn series_attributes(
             "datasets": datasets,
             "metadata": {
                 "method": method,
+                "generated_coordinate_convention": "voxel-centres-v1",
+                "edge_policy": "partial blocks average available samples on the nominal regular grid",
                 "version": env!("CARGO_PKG_VERSION"),
             }
         }]

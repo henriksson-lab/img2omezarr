@@ -18,6 +18,7 @@ Performance benchmarks are documented in [docs/benchmarks.md](docs/benchmarks.md
 ## Validation And Compatibility
 
 NGFF version support is documented in [docs/ngff-support.md](docs/ngff-support.md).
+Pyramid sampling coordinates and existing-data compatibility are documented in [docs/pyramid-coordinates.md](docs/pyramid-coordinates.md).
 The real-world fixture matrix is tracked in [docs/validation.md](docs/validation.md).
 
 ## CLI Usage

@@ -11,8 +11,8 @@ pub fn downsample_nearest_bytes(
     bytes_per_sample: usize,
     factor: usize,
 ) -> Vec<u8> {
-    let out_w = (width / factor).max(1);
-    let out_h = (height / factor).max(1);
+    let out_w = width.div_ceil(factor).max(1);
+    let out_h = height.div_ceil(factor).max(1);
     let mut out = vec![0u8; out_w * out_h * bytes_per_sample];
     for y in 0..out_h {
         for x in 0..out_w {
@@ -277,8 +277,8 @@ where
     G: Fn(f64) -> Vec<u8>,
 {
     let bytes_per_sample = input.len() / (width * height).max(1);
-    let out_w = (width / factor).max(1);
-    let out_h = (height / factor).max(1);
+    let out_w = width.div_ceil(factor).max(1);
+    let out_h = height.div_ceil(factor).max(1);
     let mut out = Vec::with_capacity(out_w * out_h * bytes_per_sample);
     for y in 0..out_h {
         for x in 0..out_w {
