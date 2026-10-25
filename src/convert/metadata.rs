@@ -353,7 +353,8 @@ fn physical_size(
         PhysicalAxis::X => image.and_then(|image| image.physical_size_x),
         PhysicalAxis::Y => image.and_then(|image| image.physical_size_y),
         PhysicalAxis::Z => image.and_then(|image| image.physical_size_z),
-    };
+    }
+    .filter(|value| value.is_finite() && *value > 0.0);
     from_ome
         .or_else(|| physical_size_from_series_metadata(meta, axis))
         .unwrap_or(1.0)
@@ -625,6 +626,20 @@ mod tests {
             calibrated["ome"]["multiscales"][0]["axes"][2]["unit"],
             "micrometer"
         );
+    }
+
+    #[cfg(feature = "core-bioformats")]
+    #[test]
+    fn invalid_ome_physical_sizes_fall_back_to_positive_spacing() {
+        let meta = ImageMetadata::default();
+        let image = bioformats_rs::OmeImage {
+            physical_size_x: Some(0.0),
+            physical_size_y: Some(-2.0),
+            physical_size_z: Some(f64::NAN),
+            ..Default::default()
+        };
+
+        assert_eq!(physical_sizes_xyz(Some(&image), &meta), [1.0, 1.0, 1.0]);
     }
 
     #[cfg(feature = "core-bioformats")]

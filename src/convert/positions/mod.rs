@@ -267,6 +267,17 @@ pub struct StageReading {
     pub unit: String,
     /// Where it came from, e.g. `Plane TheZ=0 TheC=0 TheT=0`.
     pub detail: String,
+    /// A value whose unit cannot be placed; `xyz` lacks it.
+    pub unit_issue: Option<StageUnitIssue>,
+}
+
+/// Why a stage reading's unit cannot be placed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StageUnitIssue {
+    /// `reference frame` or `pixel`: a position, but not a physical one.
+    NotALength(String),
+    /// Not a unit symbol this knows.
+    Unknown(String),
 }
 
 /// The position chosen for one tile, and where it came from.
@@ -423,6 +434,21 @@ fn place_from_stage(tile: &Tile, stage_axes: Option<StageAxes>) -> anyhow::Resul
             "{} found, but the axes are uncalibrated, so it cannot be placed",
             stage.detail
         )));
+    }
+    match &stage.unit_issue {
+        Some(StageUnitIssue::NotALength(unit)) => {
+            return Ok(Placement::none(format!(
+                "{} found, but in {unit}, which is not a physical length, so it cannot be placed",
+                stage.detail
+            )));
+        }
+        Some(StageUnitIssue::Unknown(unit)) => anyhow::bail!(
+            "{}: {} has a position in the unknown unit `{unit}`; give the positions with \
+             --positions or a grid, or convert with --no-positions",
+            tile.label(),
+            stage.detail
+        ),
+        None => {}
     }
     let unit = LengthUnit::parse(&stage.unit)?;
     let image = mapping.image_zyx(stage.xyz);

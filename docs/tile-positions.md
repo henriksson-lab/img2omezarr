@@ -31,7 +31,7 @@ metadata and no hand-given overlap, and how `img2omezarr` writes it.
 "img2omezarr": {
   "positions": {
     "source": "ome-plane",
-    "detail": "Plane TheZ=0 TheC=0 TheT=0: stage x 103, y -20, z 3 (unit not reported by the reader; micrometer assumed), micrometer",
+    "detail": "Plane TheZ=0 TheC=0 TheT=0: stage x 103 µm, y -20 µm, z 3 µm, micrometer",
     "stage_axes": "x,y,z",
     "grid": [0, 1]
   }
@@ -74,9 +74,20 @@ relative placement, which is what stitching uses, is right either way.
 The plane used is the image's first, `TheZ=0 TheC=0 TheT=0` (else the first
 listed); its z is the first voxel's. An axis the plane lacks is taken from the
 image's `StageLabel`; an axis neither gives is 0, and the detail says so.
-bioformats-rs does not report `PositionXUnit`; Bio-Formats readers store stage
-positions in micrometres, so micrometres are assumed. An image whose axes are
-uncalibrated (no physical size) gets no translation.
+Each value has the unit Bio-Formats gives it (`Plane.PositionXUnit`,
+`StageLabel.XUnit`; in OME-XML an absent unit is the schema's default,
+`reference frame`), as bioformats-rs reports it:
+
+- a length (`µm`, `nm`, `mm`, `m`, ...) is converted, exactly, to the image's
+  axis unit;
+- `reference frame` or `pixel` is not a physical position: the image gets no
+  translation from this source, and the detail says why;
+- an unknown symbol is refused (give the positions with `--positions` or a
+  grid, or convert with `--no-positions`);
+- a value whose reader recorded no unit is taken as micrometres, and the
+  detail says so.
+
+An image whose axes are uncalibrated (no physical size) gets no translation.
 
 The default mapping is the identity: stage x, y, z are image x, y, z.
 
@@ -142,7 +153,12 @@ x 0.973; residuals 2.2 (y) and 6.7 (x) µm max with the scale fitted, 4.3 and
 one column (`[07 x 01]` has `[00 x 00]`'s position, ...; `[07 x 00]` has (35,
 0)), in every file's `TileConfiguration` and in their own `<Offset>`. The
 layout check refuses it: four duplicate positions, and five row steps and one
-column step that run the wrong way.
+column step that run the wrong way. The conversions in
+`/husky/otherdataset/teresa/clearmap_em/osf-cztq2/cFos` carry grid positions
+instead (`set-positions --overlap 119,120 --grid-unit voxel`, 2026-10-22),
+from which `tile-stitching` reproduces the earlier `--overlap 120,120` stitch
+exactly (see Validation): the vendor pitch is 2% longer than the stitched one,
+which in y is more than the row search covers.
 
 `set-positions --from-originals DIR` matches each image to its original in
 `DIR` by name without extension, else by grid index (the default `<row> x
