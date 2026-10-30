@@ -3,6 +3,10 @@ pub mod config;
 pub mod downsample;
 pub mod dtype;
 pub mod metadata;
+#[cfg(feature = "core-bioformats")]
+pub mod ost;
+#[cfg(feature = "core-bioformats")]
+mod pipeline;
 pub mod planner;
 pub mod positions;
 pub mod progress;
@@ -62,6 +66,10 @@ where
     let per_job = jobs
         .par_iter()
         .map(|job| -> anyhow::Result<Vec<positions::Tile>> {
+            // OST recordings carry no stage positions.
+            if ost::is_ost_input(&job.input) {
+                return Ok(Vec::new());
+            }
             let mut source = crate::convert::reader::BioformatsImageSource::open(&job.input)?;
             let selected = planner::selected_series(&settings.series, source.series_count())?;
             positions::ome::tiles(&mut source, &job.input, &selected)
@@ -74,7 +82,11 @@ where
     .into_iter();
     Ok(per_job
         .iter()
-        .map(|job_tiles| Some(placements.by_ref().take(job_tiles.len()).collect()))
+        .zip(jobs)
+        .map(|(job_tiles, job)| {
+            (!ost::is_ost_input(&job.input))
+                .then(|| placements.by_ref().take(job_tiles.len()).collect())
+        })
         .collect())
 }
 
@@ -122,8 +134,9 @@ where
     use rayon::prelude::*;
 
     let worker_count = settings.max_workers.max(1);
+    let active_jobs = jobs.len().min(worker_count);
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(worker_count)
+        .num_threads(active_jobs)
         .build()?;
     let progress = &progress;
     let settings = &settings;
@@ -135,7 +148,13 @@ where
                     anyhow::bail!("conversion cancelled");
                 }
                 progress.job_started(index, &job.input);
-                let result = convert_one(job, placements, settings, progress);
+                // Divide the total budget between concurrently active inputs.
+                // Each job's budget includes its source-reading producer.
+                let slot = rayon::current_thread_index().unwrap_or(0);
+                let mut job_settings = settings.clone();
+                job_settings.max_workers =
+                    worker_count / active_jobs + usize::from(slot < worker_count % active_jobs);
+                let result = convert_one(job, placements, &job_settings, progress);
                 if let Ok(report) = &result {
                     progress.job_finished(index, &report.output);
                 }
@@ -165,6 +184,22 @@ where
     use crate::convert::reader::BioformatsImageSource;
     use crate::convert::upload::{final_output_path, materialize_output_target};
     use crate::convert::writer::write_omezarr_placed;
+
+    if ost::is_ost_input(&job.input) {
+        let local_output = materialize_output_target(&job.output)?;
+        let series_written = ost::write_ost_omezarr(&job.input, &local_output, settings, progress)?;
+        upload::finish_output_target(&local_output, &job.output, settings.overwrite)?;
+        return Ok(ConversionReport {
+            input: job.input,
+            output: final_output_path(&job.output),
+            series_written,
+        });
+    }
+    if settings.ngff_version == config::NgffVersion::V06 {
+        anyhow::bail!(
+            "OME-Zarr 0.6 output is currently implemented for Endrov OST recordings only"
+        );
+    }
 
     let mut source = BioformatsImageSource::open(&job.input)?;
     let placements = match placements {

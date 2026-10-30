@@ -18,24 +18,32 @@ upload-s3 = ["dep:object_store", "dep:tokio"]
 
 [dependencies]
 anyhow = "1"
-bioformats-rs = { git = "https://github.com/henriksson-lab/bioformats-rs.git", package = "bioformats", optional = true, default-features = false, features = ["jpegxr", "zarr", "gpl"] }
+bioformats-rs = { git = "https://github.com/henriksson-lab/bioformats-rs.git", rev = "7008bddd05c974a0340501c2029347ebcbd43cac", package = "bioformats", optional = true, default-features = false, features = ["jpegxr", "zarr", "gpl"] }
 bytemuck = "1"
 clap = { version = "4", features = ["derive"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 ndarray = "0.17"
 num-traits = "0.2"
 object_store = { version = "0.12", features = ["aws"], optional = true }
 rayon = "1"
 regex = "1"
+roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
 thiserror = "2"
+tiff = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 zarrs = { version = "0.23", features = ["filesystem"] }
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+zune-core = "0.5"
+zune-jpeg = "0.5"
 
 [dev-dependencies]
 futures = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tempfile = "3"
 
 [[bin]]

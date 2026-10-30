@@ -35,6 +35,7 @@ pub struct S3Credentials {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NgffVersion {
+    V06,
     V05,
     V04,
 }
@@ -48,6 +49,7 @@ impl Default for NgffVersion {
 impl NgffVersion {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::V06 => "0.6",
             Self::V05 => "0.5",
             Self::V04 => "0.4",
         }
@@ -126,6 +128,8 @@ pub struct ConversionSettings {
     pub overwrite: bool,
     pub write_omero_metadata: bool,
     pub write_ome_xml: bool,
+    /// Total CPU budget including stateful reader producers and chunk workers.
+    /// Defaults to all available cores; 1 selects the serial path.
     pub max_workers: usize,
     /// Where each image's level-0 translation comes from
     /// (`docs/tile-positions.md`).

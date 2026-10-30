@@ -30,12 +30,25 @@ img2omezarr set-positions --overlap 120,120 --grid-unit voxel TILE.ome.zarr...
 img2omezarr set-positions --from-originals RAW_DIR TILE.ome.zarr...
 ```
 
+Endrov OST 3.x recordings (`*.ost.zip` or an `.ost/` directory, e.g. the
+BioImage Archive S-BIAD191 C. elegans embryo movies) are converted natively,
+one multiscale image per channel with every frame's timestamp and exposure; see
+[docs/ost.md](docs/ost.md) for the layout and why.
+
 Tiles get their stage position as a level-0 `translation`, from a
 `--positions` table, a grid read from the names, a format's own metadata
 (LaVision UltraMicroscope), or the reader's OME metadata; see
 [docs/tile-positions.md](docs/tile-positions.md). `set-positions` writes them
 into existing OME-Zarr images without touching chunk data, reading the
 original files when given them.
+
+`--workers` defaults to all available CPU cores and is a total budget shared
+across input jobs. A single dataset also uses this budget: one producer owns
+the stateful Bio-Formats reader, while chunk workers downsample, compress and
+write detached buffers. A bounded queue limits prefetched chunks. Each task
+owns a separate Zarr chunk; rendering statistics remain deterministic across
+worker counts. Use `--workers 1` for serial converter scheduling. Reader I/O and
+decoding remain serialized until the reader API offers independent handles.
 
 Run `img2omezarr --help` for the full CLI options.
 

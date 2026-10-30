@@ -208,6 +208,15 @@ pub fn series_attributes(
                 .collect::<Vec<_>>()
         });
     let calibrated = spatial_sizes_calibrated(image);
+    let time_increment = image
+        .and_then(|image| image.time_increment)
+        .filter(|step| step.is_finite() && *step > 0.0);
+    // Incucyte's stored levels resize the full extent, including 65 -> 33
+    // rows at the last level. An integer rounded factor miscalibrates Y.
+    let incucyte = meta
+        .series_metadata
+        .get("reader")
+        .is_some_and(|value| value.to_string() == "IncucyteReader");
     let axes_json: Vec<Value> = axes
         .iter()
         .map(|axis| {
@@ -219,6 +228,9 @@ pub fn series_attributes(
                     AxisKind::Space => "space",
                 },
             });
+            if matches!(axis.name.kind(), AxisKind::Time) && time_increment.is_some() {
+                value["unit"] = json!("second");
+            }
             if calibrated && matches!(axis.name.kind(), AxisKind::Space) {
                 value["unit"] = json!("micrometer");
             }
@@ -232,6 +244,25 @@ pub fn series_attributes(
             let scale = axes
                 .iter()
                 .map(|axis| match axis.name.as_str() {
+                    "t" => time_increment.unwrap_or(1.0),
+                    "x" if incucyte
+                        && matches!(
+                            level.source,
+                            crate::convert::planner::ResolutionSource::Source(_)
+                        ) =>
+                    {
+                        physical_size(image, meta, PhysicalAxis::X) * meta.size_x as f64
+                            / level.size_x.max(1) as f64
+                    }
+                    "y" if incucyte
+                        && matches!(
+                            level.source,
+                            crate::convert::planner::ResolutionSource::Source(_)
+                        ) =>
+                    {
+                        physical_size(image, meta, PhysicalAxis::Y) * meta.size_y as f64
+                            / level.size_y.max(1) as f64
+                    }
                     "x" => physical_size(image, meta, PhysicalAxis::X) * f64::from(level.scale_x),
                     "y" => physical_size(image, meta, PhysicalAxis::Y) * f64::from(level.scale_y),
                     "z" => physical_size(image, meta, PhysicalAxis::Z) * f64::from(level.scale_z),
@@ -276,6 +307,18 @@ pub fn series_attributes(
         })
         .unwrap_or_else(|| format!("Series {series_index}"));
 
+    let generated = levels.iter().any(|level| {
+        matches!(
+            level.source,
+            crate::convert::planner::ResolutionSource::Generated
+        )
+    });
+    let reused = levels.iter().any(|level| {
+        matches!(
+            level.source,
+            crate::convert::planner::ResolutionSource::Source(_)
+        )
+    });
     let method = match settings.downsampling {
         crate::convert::config::Downsampling::Nearest => {
             "img2omezarr nearest-neighbor byte downsampling"
@@ -283,6 +326,11 @@ pub fn series_attributes(
         crate::convert::config::Downsampling::Average => "img2omezarr average downsampling",
     };
 
+    let method = match (reused, generated) {
+        (true, false) => "source pyramid (pixels reused)".to_owned(),
+        (true, true) => format!("source pyramid with {method} for generated levels"),
+        _ => method.to_owned(),
+    };
     let mut ome_attrs = json!({
         "version": settings.ngff_version.as_str(),
         "multiscales": [{
@@ -297,6 +345,15 @@ pub fn series_attributes(
             }
         }]
     });
+
+    if !generated {
+        let metadata = &mut ome_attrs["multiscales"][0]["metadata"];
+        if let Some(metadata) = metadata.as_object_mut() {
+            metadata.remove("generated_coordinate_convention");
+            metadata.remove("edge_policy");
+            metadata.insert("source_coordinate_convention".into(), json!("unspecified"));
+        }
+    }
 
     if settings.write_omero_metadata {
         ome_attrs["omero"] = omero_metadata(series_index, meta, ome, channel_windows);

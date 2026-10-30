@@ -17,6 +17,11 @@ legacy-compatible default expected by most OME-Zarr 0.4 readers.
 - CLI and GUI default to NGFF 0.5.
 - Generated pyramid metadata records the downsampling method.
 - Source pyramid levels can be reused when requested and exposed by the reader.
+- A finite positive OME time increment is written as a time-axis scale in seconds; per-plane timestamps remain in the OME-XML sidecar.
+- Reused Incucyte levels preserve their extent-based spacing, including the noninteger final Y reduction. Source pixels are identified as reused rather than generated averages.
+- Endrov OST recordings are written as one image per channel under a
+  bioformats2raw-style root, with the frame-id time axis and per-frame
+  metadata described in [ost.md](ost.md).
 - Tile positions are written as a level-0 `translation`, with provenance in
   the `img2omezarr` group attribute, in both versions; see
   [tile-positions.md](tile-positions.md).

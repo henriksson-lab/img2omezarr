@@ -1,6 +1,7 @@
+use super::pipeline::{with_chunk_workers, ChunkExecutor};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 
 use ndarray::{ArrayD, IxDyn};
 use zarrs::array::codec::bytes_to_bytes::blosc::{
@@ -59,6 +60,19 @@ pub fn write_omezarr_placed<P>(
 where
     P: ProgressSink,
 {
+    with_chunk_workers(settings.max_workers.max(1), |executor| {
+        write_omezarr_inner(source, output, settings, placements, progress, executor)
+    })
+}
+
+fn write_omezarr_inner<P: ProgressSink>(
+    source: &mut BioformatsImageSource,
+    output: &Path,
+    settings: &ConversionSettings,
+    placements: Option<&[Placement]>,
+    progress: &P,
+    executor: Option<&ChunkExecutor>,
+) -> anyhow::Result<Vec<usize>> {
     validate_version_settings(settings)?;
     prepare_output(output, settings.overwrite)?;
     let store = Arc::new(FilesystemStore::new(output)?);
@@ -67,6 +81,9 @@ where
         anyhow::bail!("one tile position per selected series is needed");
     }
     let collection_ome = source.ome_metadata();
+    let complete_collection = collection_ome
+        .as_ref()
+        .is_some_and(|ome| ome.images.len() == source.series_count());
     let hcs_paths = collection_ome
         .as_ref()
         .map(|ome| hcs_image_paths(ome, &selected))
@@ -113,14 +130,26 @@ where
         source.set_series(series)?;
         source.set_resolution(0)?;
         let meta = source.metadata();
-        let ome = source.ome_metadata();
+        // Cache complete indexed collections (including all Incucyte plane
+        // XML). Readers with only current-series metadata keep their original
+        // state-dependent refresh behavior.
+        let current_ome = if complete_collection {
+            None
+        } else {
+            source.ome_metadata()
+        };
+        let ome = if complete_collection {
+            collection_ome.as_ref()
+        } else {
+            current_ome.as_ref()
+        };
         if settings.write_ome_xml && !wrote_ome_xml {
-            if let Some(ome) = ome.as_ref() {
+            if let Some(ome) = ome {
                 write_ome_xml(output, &meta, ome)?;
                 wrote_ome_xml = true;
             }
         }
-        let levels = resolution_levels(source, &meta, ome.as_ref(), series, settings)?;
+        let levels = resolution_levels(source, &meta, ome, series, settings)?;
         let image_path = if direct_image {
             String::new()
         } else {
@@ -135,17 +164,18 @@ where
             &image_path,
             &hcs_paths,
             &meta,
-            ome.as_ref(),
+            ome,
             &levels,
             placements.map(|placements| &placements[position]),
             progress,
+            executor,
         )?;
         written.push(series);
     }
     Ok(written)
 }
 
-fn validate_version_settings(settings: &ConversionSettings) -> anyhow::Result<()> {
+pub(crate) fn validate_version_settings(settings: &ConversionSettings) -> anyhow::Result<()> {
     if settings.ngff_version == NgffVersion::V04
         && settings.compression.codec == CompressionCodec::Zstd
     {
@@ -220,7 +250,7 @@ fn resolution_levels(
     ))
 }
 
-fn prepare_output(output: &Path, overwrite: bool) -> anyhow::Result<()> {
+pub(crate) fn prepare_output(output: &Path, overwrite: bool) -> anyhow::Result<()> {
     if output.exists() {
         if overwrite {
             if output.is_dir() {
@@ -247,6 +277,7 @@ fn write_ome_xml(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_series<P>(
     source: &mut BioformatsImageSource,
     output: &Path,
@@ -260,6 +291,7 @@ fn write_series<P>(
     levels: &[ResolutionLevel],
     placement: Option<&Placement>,
     progress: &P,
+    executor: Option<&ChunkExecutor>,
 ) -> anyhow::Result<()>
 where
     P: ProgressSink,
@@ -296,9 +328,11 @@ where
         * meta.size_z.max(1) as usize
         * meta.size_y.max(1) as usize
         * meta.size_x.max(1) as usize;
-    let mut channel_statistics = (0..meta.size_c.max(1))
-        .map(|_| ChannelStatistics::new(samples_per_channel))
-        .collect::<Vec<_>>();
+    let channel_statistics = Arc::new(Mutex::new(
+        (0..meta.size_c.max(1))
+            .map(|_| ChannelStatistics::new(samples_per_channel))
+            .collect::<Vec<_>>(),
+    ));
 
     let mut done = 0usize;
     for level in levels {
@@ -338,7 +372,8 @@ where
             &mut done,
             total_chunks,
             progress,
-            &mut channel_statistics,
+            &channel_statistics,
+            executor,
         )?;
     }
 
@@ -350,6 +385,8 @@ where
         .flatten();
     let fallback = fallback_display_range(meta);
     let channel_windows = channel_statistics
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|statistics| statistics.window(source_window, fallback))
         .collect::<Vec<_>>();
@@ -367,7 +404,8 @@ where
     Ok(())
 }
 
-fn write_level<P>(
+#[allow(clippy::too_many_arguments)]
+fn write_level<P: ProgressSink>(
     source: &mut BioformatsImageSource,
     output: &Path,
     settings: &ConversionSettings,
@@ -378,68 +416,140 @@ fn write_level<P>(
     done: &mut usize,
     total_chunks: usize,
     progress: &P,
-    channel_statistics: &mut [ChannelStatistics],
-) -> anyhow::Result<()>
-where
-    P: ProgressSink,
-{
+    channel_statistics: &Arc<Mutex<Vec<ChannelStatistics>>>,
+    executor: Option<&ChunkExecutor>,
+) -> anyhow::Result<()> {
     match level.source {
         ResolutionSource::Generated => source.set_resolution(0)?,
-        ResolutionSource::Source(source_resolution) => source.set_resolution(source_resolution)?,
+        ResolutionSource::Source(resolution) => source.set_resolution(resolution)?,
     }
-
-    let size_z = level.size_z;
-    let size_c = meta.size_c.max(1) as usize;
-    let size_t = meta.size_t.max(1) as usize;
     let bps = bytes_per_sample(meta.pixel_type);
-    let node_path = output.join(image_path).join(level.index.to_string());
-
-    for t in 0..size_t {
-        for c in 0..size_c {
-            for z0 in (0..size_z).step_by(settings.chunk_depth.max(1)) {
-                let depth = settings.chunk_depth.max(1).min(size_z - z0);
+    let node_path = Arc::new(output.join(image_path).join(level.index.to_string()));
+    // A tiny immutable layout, not a clone of proprietary per-plane metadata.
+    let layout = Arc::new(ImageMetadata {
+        pixel_type: meta.pixel_type,
+        is_little_endian: meta.is_little_endian,
+        is_rgb: meta.is_rgb,
+        is_interleaved: meta.is_interleaved,
+        ..Default::default()
+    });
+    let (completed_tx, completed_rx) = mpsc::channel::<anyhow::Result<()>>();
+    let mut submitted = 0;
+    let mut received = 0;
+    let mut offsets = vec![0usize; meta.size_c.max(1) as usize];
+    for t in 0..meta.size_t.max(1) as usize {
+        for (c, channel_offset) in offsets.iter_mut().enumerate() {
+            for z0 in (0..level.size_z).step_by(settings.chunk_depth.max(1)) {
+                let depth = settings.chunk_depth.max(1).min(level.size_z - z0);
                 for y in (0..level.size_y).step_by(settings.tile_height.max(1)) {
                     let height = settings.tile_height.max(1).min(level.size_y - y);
                     for x in (0..level.size_x).step_by(settings.tile_width.max(1)) {
                         let width = settings.tile_width.max(1).min(level.size_x - x);
-                        let bytes = read_chunk_bytes(
-                            source,
-                            meta,
-                            settings.downsampling,
-                            level,
-                            x,
-                            y,
-                            z0,
-                            width,
-                            height,
-                            depth,
-                            c,
-                            t,
-                            bps,
-                        )?;
-                        if level.index == 0 {
-                            channel_statistics[c].observe_bytes(
-                                &bytes,
-                                meta.pixel_type,
-                                meta.is_little_endian,
-                            );
+                        if progress.is_cancelled() {
+                            anyhow::bail!("conversion cancelled");
                         }
+                        let offset = *channel_offset;
+                        *channel_offset += width * height * depth;
                         let origin = [t as u64, c as u64, z0 as u64, y as u64, x as u64];
                         let region_shape = [1usize, 1, depth, height, width];
-                        write_bytes_region(
-                            &node_path,
-                            &origin,
-                            &region_shape,
-                            meta.pixel_type,
-                            meta.is_little_endian,
-                            &bytes,
-                        )?;
-                        *done += 1;
-                        progress.chunk_finished(series, level.index, *done, total_chunks);
+                        if let Some(executor) = executor {
+                            // Only this producer accesses the mutable reader.
+                            let raw = read_chunk_input(
+                                source, meta, level, x, y, z0, width, height, depth, c, t, bps,
+                            )?;
+                            let (layout, node_path, stats, completed) = (
+                                layout.clone(),
+                                node_path.clone(),
+                                channel_statistics.clone(),
+                                completed_tx.clone(),
+                            );
+                            let method = settings.downsampling;
+                            let collect_statistics = level.index == 0;
+                            executor.submit(move || {
+                                let result =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        let bytes = finish_chunk(raw, &layout, method);
+                                        if collect_statistics {
+                                            stats.lock().unwrap_or_else(|e| e.into_inner())[c]
+                                                .observe_bytes_at(
+                                                    &bytes,
+                                                    layout.pixel_type,
+                                                    layout.is_little_endian,
+                                                    offset,
+                                                );
+                                        }
+                                        // Each task owns one distinct regular Zarr chunk,
+                                        // including boundary chunks: no shared-key RMW.
+                                        write_bytes_region(
+                                            &node_path,
+                                            &origin,
+                                            &region_shape,
+                                            layout.pixel_type,
+                                            layout.is_little_endian,
+                                            &bytes,
+                                        )
+                                    }))
+                                    .unwrap_or_else(|_| {
+                                        Err(anyhow::anyhow!("chunk worker panicked"))
+                                    });
+                                let _ = completed.send(result);
+                            })?;
+                            submitted += 1;
+                            for result in completed_rx.try_iter() {
+                                result?;
+                                received += 1;
+                                *done += 1;
+                                progress.chunk_finished(series, level.index, *done, total_chunks);
+                            }
+                        } else {
+                            let bytes = read_chunk_bytes(
+                                source,
+                                meta,
+                                settings.downsampling,
+                                level,
+                                x,
+                                y,
+                                z0,
+                                width,
+                                height,
+                                depth,
+                                c,
+                                t,
+                                bps,
+                            )?;
+                            if level.index == 0 {
+                                channel_statistics.lock().unwrap_or_else(|e| e.into_inner())[c]
+                                    .observe_bytes_at(
+                                        &bytes,
+                                        meta.pixel_type,
+                                        meta.is_little_endian,
+                                        offset,
+                                    );
+                            }
+                            write_bytes_region(
+                                &node_path,
+                                &origin,
+                                &region_shape,
+                                meta.pixel_type,
+                                meta.is_little_endian,
+                                &bytes,
+                            )?;
+                            *done += 1;
+                            progress.chunk_finished(series, level.index, *done, total_chunks);
+                        }
                     }
                 }
             }
         }
+    }
+    drop(completed_tx);
+    while received < submitted {
+        completed_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("chunk worker exited without a result"))??;
+        received += 1;
+        *done += 1;
+        progress.chunk_finished(series, level.index, *done, total_chunks);
     }
     Ok(())
 }
@@ -477,6 +587,21 @@ impl ChannelStatistics {
         if sample_this && self.samples.len() < MAX_DISPLAY_SAMPLES {
             self.samples.push(value);
         }
+    }
+
+    // Assign sample indices in producer order, irrespective of completion
+    // order, so --workers does not change the rendering windows.
+    fn observe_bytes_at(
+        &mut self,
+        bytes: &[u8],
+        pixel_type: PixelType,
+        little_endian: bool,
+        offset: usize,
+    ) {
+        let previous = self.seen;
+        self.seen = offset;
+        self.observe_bytes(bytes, pixel_type, little_endian);
+        self.seen = self.seen.max(previous);
     }
 
     fn observe_bytes(&mut self, bytes: &[u8], pixel_type: PixelType, little_endian: bool) {
@@ -590,11 +715,125 @@ fn source_display_window(image: Option<&bioformats_rs::OmeImage>) -> Option<(f64
     (start < end).then_some((start, end))
 }
 
+struct RawDepthBlock {
+    width: usize,
+    height: usize,
+    planes: Vec<Vec<u8>>,
+}
+
+struct RawChunk {
+    width: usize,
+    height: usize,
+    bps: usize,
+    rgb: usize,
+    sample: usize,
+    scale_xy: usize,
+    direct: bool,
+    blocks: Vec<RawDepthBlock>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_chunk_input(
+    source: &mut BioformatsImageSource,
+    meta: &ImageMetadata,
+    level: &ResolutionLevel,
+    x: usize,
+    y: usize,
+    z0: usize,
+    width: usize,
+    height: usize,
+    depth: usize,
+    c: usize,
+    t: usize,
+    bps: usize,
+) -> anyhow::Result<RawChunk> {
+    let scale_xy = level.scale_x.max(1) as usize;
+    let scale_z = level.scale_z.max(1) as usize;
+    let direct = matches!(level.source, ResolutionSource::Source(_)) || level.index == 0;
+    let rgb = rgb_samples(meta);
+    let mut blocks = Vec::with_capacity(depth);
+    for dz in 0..depth {
+        let source_z0 = (z0 + dz) * scale_z;
+        let source_depth = scale_z.min(meta.size_z.max(1) as usize - source_z0);
+        let (sx, sy, sw, sh) = if direct {
+            (x, y, width, height)
+        } else {
+            (
+                x * scale_xy,
+                y * scale_xy,
+                (width * scale_xy).min(meta.size_x as usize - x * scale_xy),
+                (height * scale_xy).min(meta.size_y as usize - y * scale_xy),
+            )
+        };
+        let mut planes = Vec::with_capacity(source_depth);
+        for z in source_z0..source_z0 + source_depth {
+            let plane = plane_index(
+                meta.dimension_order,
+                z as u32,
+                (c / rgb) as u32,
+                t as u32,
+                meta.size_z.max(1),
+                (meta.size_c.max(1) as usize / rgb) as u32,
+                meta.size_t.max(1),
+            );
+            planes.push(source.open_region(plane, sx as u32, sy as u32, sw as u32, sh as u32)?);
+        }
+        blocks.push(RawDepthBlock {
+            width: sw,
+            height: sh,
+            planes,
+        });
+    }
+    Ok(RawChunk {
+        width,
+        height,
+        bps,
+        rgb,
+        sample: c % rgb,
+        scale_xy,
+        direct,
+        blocks,
+    })
+}
+
+fn finish_chunk(raw: RawChunk, meta: &ImageMetadata, method: Downsampling) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.width * raw.height * raw.blocks.len() * raw.bps);
+    for block in raw.blocks {
+        let depth = block.planes.len();
+        let mut planes = Vec::with_capacity(raw.width * raw.height * depth * raw.bps);
+        for plane in block.planes {
+            let bytes = extract_rgb_sample(meta, plane, raw.sample, raw.rgb, raw.bps);
+            if raw.direct {
+                planes.extend(bytes);
+            } else {
+                planes.extend(downsample_bytes(
+                    &bytes,
+                    block.width,
+                    block.height,
+                    meta.pixel_type,
+                    meta.is_little_endian,
+                    raw.scale_xy,
+                    method,
+                ));
+            }
+        }
+        out.extend(reduce_depth_bytes(
+            &planes,
+            raw.width * raw.height,
+            depth,
+            meta.pixel_type,
+            meta.is_little_endian,
+            method,
+        ));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_chunk_bytes(
     source: &mut BioformatsImageSource,
     meta: &ImageMetadata,
-    downsampling: Downsampling,
+    method: Downsampling,
     level: &ResolutionLevel,
     x: usize,
     y: usize,
@@ -606,58 +845,13 @@ fn read_chunk_bytes(
     t: usize,
     bps: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    let scale_xy = level.scale_x.max(1) as usize;
-    let scale_z = level.scale_z.max(1) as usize;
-    let mut out = Vec::with_capacity(width * height * depth * bps);
-    for dz in 0..depth {
-        let source_z0 = (z0 + dz) * scale_z;
-        let source_depth = scale_z.min(meta.size_z.max(1) as usize - source_z0);
-        let mut planes = Vec::with_capacity(width * height * source_depth * bps);
-        for source_z in source_z0..source_z0 + source_depth {
-            let rgb = rgb_samples(meta);
-            let plane = plane_index(
-                meta.dimension_order,
-                source_z as u32,
-                (c / rgb) as u32,
-                t as u32,
-                meta.size_z.max(1),
-                (meta.size_c.max(1) as usize / rgb) as u32,
-                meta.size_t.max(1),
-            );
-            if matches!(level.source, ResolutionSource::Source(_)) || level.index == 0 {
-                let plane_bytes =
-                    source.open_region(plane, x as u32, y as u32, width as u32, height as u32)?;
-                let plane_bytes = extract_rgb_sample(meta, plane_bytes, c % rgb, rgb, bps);
-                planes.extend_from_slice(&plane_bytes);
-            } else {
-                let sx = x * scale_xy;
-                let sy = y * scale_xy;
-                let sw = (width * scale_xy).min(meta.size_x as usize - sx);
-                let sh = (height * scale_xy).min(meta.size_y as usize - sy);
-                let plane_bytes =
-                    source.open_region(plane, sx as u32, sy as u32, sw as u32, sh as u32)?;
-                let plane_bytes = extract_rgb_sample(meta, plane_bytes, c % rgb, rgb, bps);
-                planes.extend(downsample_bytes(
-                    &plane_bytes,
-                    sw,
-                    sh,
-                    meta.pixel_type,
-                    meta.is_little_endian,
-                    scale_xy,
-                    downsampling,
-                ));
-            }
-        }
-        out.extend(reduce_depth_bytes(
-            &planes,
-            width * height,
-            source_depth,
-            meta.pixel_type,
-            meta.is_little_endian,
-            downsampling,
-        ));
-    }
-    Ok(out)
+    Ok(finish_chunk(
+        read_chunk_input(
+            source, meta, level, x, y, z0, width, height, depth, c, t, bps,
+        )?,
+        meta,
+        method,
+    ))
 }
 
 /// Samples per plane: an RGB plane carries several channels at once.
@@ -694,7 +888,7 @@ fn extract_rgb_sample(
     }
 }
 
-fn write_group(
+pub(crate) fn write_group(
     store: &Arc<FilesystemStore>,
     node: &str,
     attributes: serde_json::Value,
@@ -705,7 +899,7 @@ fn write_group(
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("group attributes must be a JSON object"))?;
     let group = match version {
-        NgffVersion::V05 => {
+        NgffVersion::V06 | NgffVersion::V05 => {
             let mut builder = GroupBuilder::new();
             builder.attributes(attrs);
             builder.build(store.clone(), node)?
@@ -725,7 +919,7 @@ fn group_attributes_for_version(
     version: NgffVersion,
 ) -> anyhow::Result<serde_json::Value> {
     match version {
-        NgffVersion::V05 => Ok(attributes),
+        NgffVersion::V06 | NgffVersion::V05 => Ok(attributes),
         NgffVersion::V04 => Ok(legacy_ngff_attributes(attributes)),
     }
 }
@@ -804,7 +998,7 @@ fn write_parent_hcs_groups(
     Ok(())
 }
 
-fn create_array(
+pub(crate) fn create_array(
     store: &Arc<FilesystemStore>,
     node: &str,
     shape: &[usize],
@@ -817,7 +1011,7 @@ fn create_array(
     let shape_u64: Vec<u64> = shape.iter().map(|&dim| dim as u64).collect();
     let chunks_u64: Vec<u64> = chunks.iter().map(|&dim| dim as u64).collect();
     let array = match settings.ngff_version {
-        NgffVersion::V05 => create_v3_array(
+        NgffVersion::V06 | NgffVersion::V05 => create_v3_array(
             store,
             node,
             shape_u64,
@@ -928,7 +1122,7 @@ fn blosc_level(settings: &ConversionSettings) -> anyhow::Result<BloscCompression
     BloscCompressionLevel::try_from(level).map_err(|err| anyhow::anyhow!(err.to_string()))
 }
 
-fn axis_names(axes: &[crate::convert::axes::Axis]) -> Vec<String> {
+pub(crate) fn axis_names(axes: &[crate::convert::axes::Axis]) -> Vec<String> {
     axes.iter()
         .map(|axis| axis.name.as_str().to_string())
         .collect()
@@ -1115,5 +1309,32 @@ mod tests {
                 end: 427.0
             }
         );
+    }
+
+    #[test]
+    fn rendering_statistics_do_not_depend_on_chunk_completion_order() {
+        let mut serial = ChannelStatistics::new(3 * MAX_DISPLAY_SAMPLES);
+        let mut reordered = ChannelStatistics::new(3 * MAX_DISPLAY_SAMPLES);
+        let chunks: Vec<Vec<u8>> = (0..12u16)
+            .map(|chunk| {
+                (0..17u16)
+                    .flat_map(|i| (chunk * 127 + i * 3).to_le_bytes())
+                    .collect()
+            })
+            .collect();
+        for chunk in &chunks {
+            serial.observe_bytes(chunk, PixelType::Uint16, true);
+        }
+        for (i, chunk) in chunks.iter().enumerate().rev() {
+            reordered.observe_bytes_at(chunk, PixelType::Uint16, true, i * 17);
+        }
+        assert_eq!(serial.seen, reordered.seen);
+        assert_eq!(
+            serial.window(None, (0.0, 65535.0)),
+            reordered.window(None, (0.0, 65535.0))
+        );
+        serial.samples.sort_by(f64::total_cmp);
+        reordered.samples.sort_by(f64::total_cmp);
+        assert_eq!(serial.samples, reordered.samples);
     }
 }

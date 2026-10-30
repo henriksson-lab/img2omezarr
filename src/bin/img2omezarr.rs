@@ -25,6 +25,17 @@ enum Command {
     /// Write tile positions into existing OME-Zarr images (only their
     /// zarr.json/.zattrs; no chunk data). See docs/tile-positions.md.
     SetPositions(SetPositionsArgs),
+    /// Upgrade an existing img2omezarr OST recording to OME-Zarr 0.6 without
+    /// rewriting acquired arrays or chunk assets.
+    MigrateOst06(MigrateOst06Args),
+}
+
+#[derive(Debug, Parser)]
+struct MigrateOst06Args {
+    recording: PathBuf,
+    /// Inspect and validate the transaction without writing anything.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -217,6 +228,7 @@ struct SettingsArgs {
     downsampling: DownsamplingArg,
     #[arg(long, default_value_t = 3)]
     compression_level: i32,
+    /// Total reader/chunk worker budget, shared across inputs. Defaults to all available cores; 1 is serial.
     #[arg(long)]
     workers: Option<usize>,
     #[arg(long)]
@@ -229,6 +241,8 @@ struct SettingsArgs {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum NgffArg {
+    #[value(name = "0.6")]
+    V06,
     #[value(name = "0.5")]
     V05,
     #[value(name = "0.4")]
@@ -257,6 +271,7 @@ enum InspectFormatArg {
 impl From<NgffArg> for NgffVersion {
     fn from(value: NgffArg) -> Self {
         match value {
+            NgffArg::V06 => Self::V06,
             NgffArg::V05 => Self::V05,
             NgffArg::V04 => Self::V04,
         }
@@ -372,11 +387,15 @@ fn main() -> anyhow::Result<()> {
                 .inputs
                 .into_iter()
                 .map(|input| {
-                    let stem = input
-                        .file_stem()
-                        .and_then(|stem| stem.to_str())
-                        .unwrap_or("image")
-                        .to_string();
+                    let stem = if img2omezarr::convert::ost::is_ost_input(&input) {
+                        img2omezarr::convert::ost::recording_name(&input)
+                    } else {
+                        input
+                            .file_stem()
+                            .and_then(|stem| stem.to_str())
+                            .unwrap_or("image")
+                            .to_string()
+                    };
                     let output = args.output_dir.join(format!("{stem}.ome.zarr"));
                     Ok(ConvertJob {
                         input,
@@ -393,6 +412,13 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Inspect(args) => inspect_input(&args.input, args.format)?,
         Command::SetPositions(args) => set_positions(&args)?,
+        Command::MigrateOst06(args) => println!(
+            "{}",
+            serde_json::to_string_pretty(&img2omezarr::convert::ost::migrate::migrate_recording(
+                &args.recording,
+                args.dry_run,
+            )?)?
+        ),
     }
     Ok(())
 }
@@ -468,6 +494,9 @@ struct InspectSeries {
 }
 
 fn inspect_report(input: &std::path::Path) -> anyhow::Result<InspectReport> {
+    if img2omezarr::convert::ost::is_ost_input(input) {
+        return inspect_ost_report(input);
+    }
     let mut source = img2omezarr::convert::reader::BioformatsImageSource::open(input)?;
     let series_count = source.series_count();
     let mut series = Vec::with_capacity(series_count);
@@ -510,6 +539,45 @@ fn inspect_report(input: &std::path::Path) -> anyhow::Result<InspectReport> {
     Ok(InspectReport {
         input: input.display().to_string(),
         series_count,
+        series,
+    })
+}
+
+/// One series per OST channel, as `convert` writes them.
+fn inspect_ost_report(input: &std::path::Path) -> anyhow::Result<InspectReport> {
+    let (recording, images) = img2omezarr::convert::ost::inspect_ost(input)?;
+    for note in &recording.notes {
+        eprintln!("warning: {note}");
+    }
+    let series = images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| InspectSeries {
+            index,
+            size_x: image.size_x as u32,
+            size_y: image.size_y as u32,
+            size_z: image.layout.size_z as u32,
+            size_c: 1,
+            size_t: image.layout.frames.len() as u32,
+            pixel_type: format!("{:?}", image.pixel_type),
+            bits_per_pixel: (image.pixel_type.bytes_per_sample() * 8) as u16,
+            image_count: image
+                .layout
+                .slices
+                .iter()
+                .map(|slices| slices.len() as u32)
+                .sum(),
+            dimension_order: format!("OST channel {}", image.layout.channel.id),
+            is_rgb: false,
+            physical_size_x: image.resolution[0].map(|value| value.to_string()),
+            physical_size_y: image.resolution[1].map(|value| value.to_string()),
+            physical_size_z: image.resolution[2].map(|value| value.to_string()),
+            pyramid_levels: 1,
+        })
+        .collect::<Vec<_>>();
+    Ok(InspectReport {
+        input: input.display().to_string(),
+        series_count: series.len(),
         series,
     })
 }
