@@ -18,10 +18,10 @@ upload-s3 = ["dep:object_store", "dep:tokio"]
 
 [dependencies]
 anyhow = "1"
-bioformats-rs = { git = "https://github.com/henriksson-lab/bioformats-rs.git", rev = "7008bddd05c974a0340501c2029347ebcbd43cac", package = "bioformats", optional = true, default-features = false, features = ["jpegxr", "zarr", "gpl"] }
+bioformats-rs = { git = "https://github.com/henriksson-lab/bioformats-rs.git", rev = "b05a410269368522b8141c95988401d1a0a5e587", package = "bioformats", optional = true, default-features = false, features = ["jpegxr", "zarr", "gpl"] }
 bytemuck = "1"
 clap = { version = "4", features = ["derive"], optional = true }
-hdf5-pure-rust = { version = "0.3", features = ["lz4"], optional = true }
+hdf5-pure-rust = { version = "0.3.11", git = "https://github.com/henriksson-lab/hdf5-pure-rs.git", rev = "6808710078ae74b7a804b82c30f27f1de379f111", features = ["lz4"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 ndarray = "0.17"
 num-traits = "0.2"

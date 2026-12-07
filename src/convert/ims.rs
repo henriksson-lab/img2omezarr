@@ -31,11 +31,6 @@ pub struct ImsLevel {
     /// The stored `Data` shape, padded up to whole chunks.
     pub stored_zyx: [usize; 3],
     pub chunk_zyx: Option<[usize; 3]>,
-    /// Whether every channel's stored `Data` is whole chunks, as Imaris
-    /// writes it. hdf5-pure-rust 0.3.10 lays out a partial edge chunk with
-    /// the clipped extent's strides in hyperslab reads (its full-dataset read
-    /// is right), so blocks of other datasets are cut from a whole read.
-    pub whole_chunks: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -62,9 +57,6 @@ pub struct ImsSource {
     channels: Vec<ImsChannel>,
     datasets: HashMap<(usize, usize, usize), Dataset>,
     current_level: usize,
-    /// One whole `(level, t, c)` dataset, little-endian, for levels whose
-    /// stored shape is not whole chunks (see [`ImsLevel::whole_chunks`]).
-    whole: Option<((usize, usize, usize), Vec<u8>)>,
 }
 
 pub fn is_ims_path(path: &Path) -> bool {
@@ -189,16 +181,12 @@ fn pixel_type_of(dataset: &Dataset) -> anyhow::Result<PixelType> {
 /// `selection` of `dataset` (`Err(())`: all of it) as little-endian bytes.
 fn read_le(
     pixel_type: PixelType,
-    selection: impl FnOnce() -> Result<Selection, ()>,
+    selection: Selection,
     dataset: &Dataset,
 ) -> anyhow::Result<Vec<u8>> {
-    let selection = selection();
     macro_rules! read {
         ($ty:ty) => {{
-            let values: Vec<$ty> = match selection {
-                Ok(selection) => hdf5(dataset.read_slice::<$ty, _>(selection), "read")?,
-                Err(()) => hdf5(dataset.read::<$ty>(), "read")?,
-            };
+            let values: Vec<$ty> = hdf5(dataset.read_slice::<$ty, _>(selection), "read")?;
             if std::mem::size_of::<$ty>() == 1 || cfg!(target_endian = "little") {
                 bytemuck::cast_slice::<$ty, u8>(&values).to_vec()
             } else {
@@ -210,10 +198,7 @@ fn read_le(
         }};
     }
     Ok(match pixel_type {
-        PixelType::Bit | PixelType::Uint8 => match selection {
-            Ok(selection) => hdf5(dataset.read_slice::<u8, _>(selection), "read")?,
-            Err(()) => hdf5(dataset.read::<u8>(), "read")?,
-        },
+        PixelType::Bit | PixelType::Uint8 => hdf5(dataset.read_slice::<u8, _>(selection), "read")?,
         PixelType::Int8 => read!(i8),
         PixelType::Uint16 => read!(u16),
         PixelType::Int16 => read!(i16),
@@ -281,13 +266,6 @@ impl ImsSource {
                         .as_ref()
                         .and_then(|chunk| <[u64; 3]>::try_from(chunk.get(..3)?).ok())
                         .map(|chunk| chunk.map(|value| value as usize));
-                    let whole_chunks = match (&raw_chunk, chunk_zyx) {
-                        (None, _) => true,
-                        (Some(_), Some(chunk)) => (0..3).all(|axis| {
-                            chunk[axis] > 0 && stored_zyx[axis].is_multiple_of(chunk[axis])
-                        }),
-                        (Some(_), None) => false,
-                    };
                     let this_type = pixel_type_of(&data)?;
                     if *pixel_type.get_or_insert(this_type) != this_type {
                         anyhow::bail!("Imaris channels have different data types");
@@ -296,12 +274,7 @@ impl ImsSource {
                         shape_zyx,
                         stored_zyx,
                         chunk_zyx,
-                        whole_chunks,
                     };
-                    match &mut layout {
-                        Some(first) if !this.whole_chunks => first.whole_chunks = false,
-                        _ => {}
-                    }
                     match &layout {
                         None => layout = Some(this),
                         Some(first) if first.shape_zyx != this.shape_zyx => {
@@ -378,7 +351,6 @@ impl ImsSource {
             channels,
             datasets: HashMap::new(),
             current_level: 0,
-            whole: None,
         })
     }
 
@@ -556,36 +528,13 @@ impl ImsSource {
             anyhow::bail!("Imaris block {origin:?}+{shape:?} (t {t}, c {c}) is out of range");
         }
         let pixel_type = self.pixel_type;
-        let level = self.levels[self.current_level].clone();
-        let bytes = if level.whole_chunks {
-            let selection = Selection::Hyperslab(
-                (0..3)
-                    .map(|axis| HyperslabDim::new(origin[axis] as u64, 1, shape[axis] as u64, 1))
-                    .collect(),
-            );
-            let dataset = self.dataset(t, c)?;
-            read_le(pixel_type, || Ok(selection), dataset)?
-        } else {
-            let key = (self.current_level, t, c);
-            if self.whole.as_ref().is_none_or(|(cached, _)| *cached != key) {
-                self.whole = None;
-                let dataset = self.dataset(t, c)?;
-                let all = read_le(pixel_type, || Err(()), dataset)?;
-                self.whole = Some((key, all));
-            }
-            let (_, all) = self.whole.as_ref().expect("just read");
-            let bps = pixel_type.bytes_per_sample();
-            let [_, stored_y, stored_x] = level.stored_zyx;
-            let row = shape[2] * bps;
-            let mut out = Vec::with_capacity(shape.iter().product::<usize>() * bps);
-            for z in origin[0]..origin[0] + shape[0] {
-                for y in origin[1]..origin[1] + shape[1] {
-                    let at = ((z * stored_y + y) * stored_x + origin[2]) * bps;
-                    out.extend_from_slice(&all[at..at + row]);
-                }
-            }
-            out
-        };
+        let selection = Selection::Hyperslab(
+            (0..3)
+                .map(|axis| HyperslabDim::new(origin[axis] as u64, 1, shape[axis] as u64, 1))
+                .collect(),
+        );
+        let dataset = self.dataset(t, c)?;
+        let bytes = read_le(pixel_type, selection, dataset)?;
         let expected = shape.iter().product::<usize>() * pixel_type.bytes_per_sample();
         if bytes.len() != expected {
             anyhow::bail!(
