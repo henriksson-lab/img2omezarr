@@ -11,7 +11,7 @@ license = "MIT"
 
 [features]
 default = []
-core-bioformats = ["dep:bioformats-rs"]
+core-bioformats = ["dep:bioformats-rs", "dep:hdf5-pure-rust"]
 cli = ["core-bioformats", "dep:clap", "dep:tracing-subscriber"]
 gui = ["core-bioformats"]
 upload-s3 = ["dep:object_store", "dep:tokio"]
@@ -21,6 +21,7 @@ anyhow = "1"
 bioformats-rs = { git = "https://github.com/henriksson-lab/bioformats-rs.git", rev = "7008bddd05c974a0340501c2029347ebcbd43cac", package = "bioformats", optional = true, default-features = false, features = ["jpegxr", "zarr", "gpl"] }
 bytemuck = "1"
 clap = { version = "4", features = ["derive"], optional = true }
+hdf5-pure-rust = { version = "0.3", features = ["lz4"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 ndarray = "0.17"
 num-traits = "0.2"

@@ -93,14 +93,28 @@ fn generated_means_are_located_at_the_native_sample_centroid() {
     assert_eq!(translation(&v, 1), json!([0.0, 0.0, z, y, x]));
 }
 #[test]
-fn nearest_and_reused_source_levels_keep_their_previous_origin() {
-    for (method, source) in [
-        (Downsampling::Nearest, ResolutionSource::Generated),
-        (Downsampling::Average, ResolutionSource::Source(1)),
-    ] {
+fn nearest_levels_keep_their_previous_origin() {
+    assert_eq!(
+        translation(
+            &attrs(Downsampling::Nearest, ResolutionSource::Generated),
+            1
+        ),
+        json!([0, 0, 0, 0, 0])
+    );
+}
+#[test]
+fn reused_source_levels_span_level_zero_extent_from_their_first_voxel_centre() {
+    // Level zero spans 8 voxels from -pitch/2: scale = extent / size and
+    // translation = first voxel centre, whatever the downsampling setting.
+    for method in [Downsampling::Average, Downsampling::Nearest] {
+        let v = attrs(method, ResolutionSource::Source(1));
+        let scale =
+            &v["ome"]["multiscales"][0]["datasets"][1]["coordinateTransformations"][0]["scale"];
+        let (z, y, x) = (5.0 * 8.0 / 4.0, 1.5 * 8.0 / 2.0, 0.5 * 8.0 / 2.0);
+        assert_eq!(scale, &json!([1.0, 1.0, z, y, x]));
         assert_eq!(
-            translation(&attrs(method, source), 1),
-            json!([0, 0, 0, 0, 0])
+            translation(&v, 1),
+            json!([0.0, 0.0, -2.5 + z / 2.0, -0.75 + y / 2.0, -0.25 + x / 2.0])
         );
     }
 }

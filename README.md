@@ -50,6 +50,27 @@ owns a separate Zarr chunk; rendering statistics remain deterministic across
 worker counts. Use `--workers 1` for serial converter scheduling. Reader I/O and
 decoding remain serialized until the reader API offers independent handles.
 
+Stored pyramids are reused by default (`--source-pyramid reuse`): a source's
+own resolution levels (Imaris `ResolutionLevel`s, pyramidal TIFF, ...) are
+copied, not recomputed, and only coarser levels it lacks are generated. Each
+level's scale is `extent / size` and its translation the first voxel centre
+([docs/pyramid-coordinates.md](docs/pyramid-coordinates.md)). Level zero and
+stored levels keep the source's chunk shape when it is known and between
+16 KiB and 64 MiB (`--no-source-chunks` turns this off). `--source-pyramid
+generate` computes every level from level zero.
+
+Imaris `.ims` files are read natively (HDF5 through `hdf5-pure-rust`, whole
+native chunks at a time, the valid `ImageSize` crop of each level, the
+`DataSetInfo` attributes kept as `imaris_source`); `--reader bioformats`
+uses Bio-Formats instead.
+
+`--verify` decodes every chunk again through zarrs right after it is written,
+compares it with the source samples and fails on any difference. It writes a
+`conversion.json` receipt into the store: the source path and identity (size,
+mtime, inode), each level/time/channel's voxel count and sha256 digests of the
+source and output samples in chunk order, the levels as written, the tool
+version and the elapsed time. It works for every input format.
+
 Run `img2omezarr --help` for the full CLI options.
 
 ## GUI S3 Profiles

@@ -180,6 +180,34 @@ pub fn source_resolution_level(
     }
 }
 
+/// A stored source level of a volume, `(z, y, x)` sizes; Z may be reduced too.
+pub fn source_volume_level(
+    index: usize,
+    source_resolution: usize,
+    base_zyx: [usize; 3],
+    size_zyx: [usize; 3],
+) -> ResolutionLevel {
+    ResolutionLevel {
+        index,
+        scale_z: rounded_scale(base_zyx[0], size_zyx[0]),
+        scale_y: rounded_scale(base_zyx[1], size_zyx[1]),
+        scale_x: rounded_scale(base_zyx[2], size_zyx[2]),
+        size_z: size_zyx[0].max(1),
+        size_y: size_zyx[1].max(1),
+        size_x: size_zyx[2].max(1),
+        source: ResolutionSource::Source(source_resolution),
+    }
+}
+
+/// Whether stored levels, `(t, c, z, y, x)` sizes finest first, form one
+/// pyramid: the same T and C, and no axis growing from a level to the next.
+pub fn is_consistent_source_pyramid(sizes: &[[usize; 5]]) -> bool {
+    !sizes.is_empty()
+        && sizes.windows(2).all(|pair| {
+            pair[0][..2] == pair[1][..2] && (2..5).all(|axis| pair[1][axis] <= pair[0][axis])
+        })
+}
+
 /// Keep every native source level, then add only generated levels that are
 /// strictly coarser in at least one spatial axis than the last level kept.
 ///
@@ -253,6 +281,28 @@ mod tests {
         assert_eq!(level.source, ResolutionSource::Source(1));
         assert_eq!((level.size_x, level.size_y), (128, 64));
         assert_eq!((level.scale_x, level.scale_y), (4, 4));
+    }
+
+    #[test]
+    fn source_pyramids_must_shrink_and_keep_t_and_c() {
+        let imaris = [
+            [1, 2, 303, 1312, 906],
+            [1, 2, 151, 656, 453],
+            [1, 2, 75, 328, 226],
+        ];
+        assert!(is_consistent_source_pyramid(&imaris));
+        assert!(!is_consistent_source_pyramid(&[
+            [1, 2, 8, 8, 8],
+            [1, 1, 4, 4, 4]
+        ]));
+        assert!(!is_consistent_source_pyramid(&[
+            [1, 1, 8, 8, 8],
+            [1, 1, 4, 16, 4]
+        ]));
+        assert!(!is_consistent_source_pyramid(&[]));
+        let level = source_volume_level(2, 2, [303, 1312, 906], [75, 328, 226]);
+        assert_eq!((level.scale_z, level.scale_y, level.scale_x), (4, 4, 4));
+        assert_eq!((level.size_z, level.size_y, level.size_x), (75, 328, 226));
     }
 
     #[test]

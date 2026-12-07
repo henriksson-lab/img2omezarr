@@ -2,6 +2,8 @@ pub mod axes;
 pub mod config;
 pub mod downsample;
 pub mod dtype;
+#[cfg(feature = "core-bioformats")]
+pub mod ims;
 pub mod metadata;
 #[cfg(feature = "core-bioformats")]
 pub mod ost;
@@ -11,6 +13,8 @@ pub mod planner;
 pub mod positions;
 pub mod progress;
 pub mod upload;
+#[cfg(feature = "core-bioformats")]
+pub mod verify;
 
 #[cfg(feature = "core-bioformats")]
 pub mod reader;
@@ -70,7 +74,10 @@ where
             if ost::is_ost_input(&job.input) {
                 return Ok(Vec::new());
             }
-            let mut source = crate::convert::reader::BioformatsImageSource::open(&job.input)?;
+            let mut source = crate::convert::reader::BioformatsImageSource::open_with(
+                &job.input,
+                settings.reader,
+            )?;
             let selected = planner::selected_series(&settings.series, source.series_count())?;
             positions::ome::tiles(&mut source, &job.input, &selected)
         })
@@ -183,11 +190,47 @@ where
 {
     use crate::convert::reader::BioformatsImageSource;
     use crate::convert::upload::{final_output_path, materialize_output_target};
-    use crate::convert::writer::write_omezarr_placed;
+    use crate::convert::verify::{source_identity, write_receipt, ReceiptInput, Verifier};
+    use crate::convert::writer::write_omezarr_verified;
+
+    let started = std::time::Instant::now();
+    let identity = settings
+        .verify
+        .then(|| source_identity(&job.input))
+        .transpose()?;
+    let verifier = settings.verify.then(Verifier::default);
+    let receipt = |local_output: &std::path::Path, reader: &str| -> anyhow::Result<()> {
+        let (Some(verifier), Some(identity)) = (&verifier, &identity) else {
+            return Ok(());
+        };
+        write_receipt(
+            ReceiptInput {
+                source: &job.input,
+                source_identity: identity.clone(),
+                output: local_output,
+                reader,
+                format: format!(
+                    "OME-Zarr {} / {:?} compression level {:?}",
+                    settings.ngff_version.as_str(),
+                    settings.compression.codec,
+                    settings.compression.level
+                ),
+                elapsed_seconds: started.elapsed().as_secs_f64(),
+            },
+            verifier,
+        )
+    };
 
     if ost::is_ost_input(&job.input) {
         let local_output = materialize_output_target(&job.output)?;
-        let series_written = ost::write_ost_omezarr(&job.input, &local_output, settings, progress)?;
+        let series_written = ost::write_ost_omezarr_verified(
+            &job.input,
+            &local_output,
+            settings,
+            progress,
+            verifier.as_ref(),
+        )?;
+        receipt(&local_output, "endrov-ost")?;
         upload::finish_output_target(&local_output, &job.output, settings.overwrite)?;
         return Ok(ConversionReport {
             input: job.input,
@@ -201,7 +244,7 @@ where
         );
     }
 
-    let mut source = BioformatsImageSource::open(&job.input)?;
+    let mut source = BioformatsImageSource::open_with(&job.input, settings.reader)?;
     let placements = match placements {
         Some(placements) => placements,
         None => {
@@ -213,13 +256,15 @@ where
         }
     };
     let local_output = materialize_output_target(&job.output)?;
-    let series_written = write_omezarr_placed(
+    let series_written = write_omezarr_verified(
         &mut source,
         &local_output,
         settings,
         Some(&placements),
         progress,
+        verifier.as_ref(),
     )?;
+    receipt(&local_output, source.reader_name())?;
     upload::finish_output_target(&local_output, &job.output, settings.overwrite)?;
     Ok(ConversionReport {
         input: job.input,

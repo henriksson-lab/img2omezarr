@@ -1,5 +1,7 @@
 #![cfg(feature = "core-bioformats")]
 
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -475,5 +477,36 @@ fn ost_converts_to_ngff_04() {
     assert_eq!(
         read_u8(&output, "/DIC/0", [2, 0, 2, 0, 0], [1, 1, 1, 14, 20]),
         dic_plane(2, 2)
+    );
+}
+
+#[test]
+fn verified_ost_conversion_has_a_receipt_matching_the_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("TEST01.ost");
+    write_dir(&input);
+    let output = temp.path().join("verified.ome.zarr");
+    let mut settings = settings(NgffVersion::V05);
+    settings.verify = true;
+    convert_many(
+        vec![ConvertJob {
+            input,
+            output: OutputTarget::Local(output.clone()),
+        }],
+        settings,
+        NoProgress,
+    )
+    .unwrap();
+    let receipt = common::assert_receipt_matches_store(&output);
+    assert_eq!(receipt["reader"], "endrov-ost");
+    let images: Vec<&str> = receipt["verification"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["image"].as_str().unwrap())
+        .collect();
+    assert!(
+        images.contains(&"DIC") && images.contains(&"GFP"),
+        "{images:?}"
     );
 }

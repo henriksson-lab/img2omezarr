@@ -59,13 +59,18 @@ fn incucyte_source_pyramid_keeps_exact_odd_height_extent_and_nominal_scan_second
 }
 
 #[test]
-fn unrelated_native_pyramids_keep_their_nominal_scale_policy() {
+fn every_stored_pyramid_level_spans_the_level_zero_extent() {
+    // Not only Incucyte: a stored level's scale is extent / size, not a
+    // rounded nominal factor, and it starts at its first voxel centre.
     let a = attributes(false, None);
     let m = &a["ome"]["multiscales"][0];
     assert!(m["axes"][0].get("unit").is_none());
+    let transforms = &m["datasets"][1]["coordinateTransformations"];
+    let scale_y = 1.244 * 1040.0 / 33.0;
+    assert_eq!(transforms[0]["scale"][3], scale_y);
     assert_eq!(
-        m["datasets"][1]["coordinateTransformations"][0]["scale"][3],
-        1.244 * 32.0
+        transforms[1]["translation"][3],
+        -1.244 / 2.0 + scale_y / 2.0
     );
 }
 

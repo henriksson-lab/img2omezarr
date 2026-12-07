@@ -24,6 +24,7 @@ use crate::convert::downsample::{downsample_bytes, reduce_depth_bytes};
 use crate::convert::metadata::{ome_group_attributes, root_attributes};
 use crate::convert::planner::{plan_volume_resolutions, ResolutionLevel};
 use crate::convert::progress::ProgressSink;
+use crate::convert::verify::{check_region, StreamDigest, Verifier};
 use crate::convert::writer::{
     axis_names, create_array, prepare_output, validate_version_settings, write_group,
 };
@@ -82,7 +83,21 @@ pub fn write_ost_omezarr<P: ProgressSink>(
     settings: &ConversionSettings,
     progress: &P,
 ) -> anyhow::Result<Vec<usize>> {
+    let local = settings.verify.then(Verifier::default);
+    write_ost_omezarr_verified(input, output, settings, progress, local.as_ref())
+}
+
+/// [`write_ost_omezarr`] that checks every chunk and records digests in
+/// `verifier` (with `settings.verify`).
+pub fn write_ost_omezarr_verified<P: ProgressSink>(
+    input: &Path,
+    output: &Path,
+    settings: &ConversionSettings,
+    progress: &P,
+    verifier: Option<&Verifier>,
+) -> anyhow::Result<Vec<usize>> {
     validate_version_settings(settings)?;
+    let verifier = verifier.filter(|_| settings.verify);
     let mut source = OstStore::open(input)?;
     let recording = read_layout(&mut source)?;
     for note in &recording.notes {
@@ -133,7 +148,7 @@ pub fn write_ost_omezarr<P: ProgressSink>(
     let mut written = Vec::with_capacity(images.len());
     for (index, image) in images.iter().enumerate() {
         write_image(
-            &pool, &source, &store, &name, index, image, settings, progress,
+            &pool, &source, &store, output, &name, index, image, settings, progress, verifier,
         )?;
         written.push(index);
     }
@@ -319,11 +334,13 @@ fn write_image<P: ProgressSink>(
     pool: &rayon::ThreadPool,
     source: &OstStore,
     store: &Arc<FilesystemStore>,
+    output: &Path,
     recording: &str,
     index: usize,
     image: &OstImage,
     settings: &ConversionSettings,
     progress: &P,
+    verifier: Option<&Verifier>,
 ) -> anyhow::Result<()> {
     let layout = &image.layout;
     let size_t = layout.frames.len();
@@ -401,7 +418,13 @@ fn write_image<P: ProgressSink>(
                     levels.iter().zip(&arrays).zip(&chunks_per_frame)
                 {
                     let bytes = level_bytes(&stack, image, size_z, level, settings.downsampling);
-                    write_frame_chunks(array, axes, t, &bytes, image.pixel_type)?;
+                    let check = verifier.map(|verifier| FrameCheck {
+                        verifier,
+                        array_dir: output.join(&layout.path).join(level.index.to_string()),
+                        image: &layout.path,
+                        level: level.index,
+                    });
+                    write_frame_chunks(array, axes, t, &bytes, image.pixel_type, check)?;
                     let finished = done.fetch_add(*grid, Ordering::SeqCst) + grid;
                     progress.chunk_finished(index, level.index, finished, total_chunks);
                 }
@@ -612,6 +635,14 @@ fn level_bytes<'a>(
     std::borrow::Cow::Owned(out)
 }
 
+/// Where `--verify` decodes a frame's chunks again and records their digests.
+struct FrameCheck<'a> {
+    verifier: &'a Verifier,
+    array_dir: std::path::PathBuf,
+    image: &'a str,
+    level: usize,
+}
+
 /// Store every chunk of frame `t`. Each frame's chunks belong to it alone
 /// (the t chunk is 1), so workers never share a chunk.
 fn write_frame_chunks(
@@ -620,7 +651,9 @@ fn write_frame_chunks(
     t: usize,
     bytes: &[u8],
     pixel_type: PixelType,
+    check: Option<FrameCheck<'_>>,
 ) -> anyhow::Result<()> {
+    let mut digest = StreamDigest::default();
     let bps = pixel_type.bytes_per_sample();
     let [size_z, size_y, size_x] = [axes[2].length, axes[3].length, axes[4].length];
     let [chunk_z, chunk_y, chunk_x] = [axes[2].chunk, axes[3].chunk, axes[4].chunk];
@@ -660,8 +693,38 @@ fn write_frame_chunks(
                     PixelType::Float32 => store!(f32),
                     PixelType::Float64 => store!(f64),
                 }
+                if let Some(check) = &check {
+                    // The valid region, without the chunk's edge padding.
+                    let size = [
+                        chunk_z.min(size_z - z0),
+                        chunk_y.min(size_y - y0),
+                        width / bps,
+                    ];
+                    let mut valid = Vec::with_capacity(size.iter().product::<usize>() * bps);
+                    for dz in 0..size[0] {
+                        for dy in 0..size[1] {
+                            let at = (dz * chunk_y + dy) * chunk_x * bps;
+                            valid.extend_from_slice(&chunk[at..at + width]);
+                        }
+                    }
+                    let checked = check_region(
+                        &check.array_dir,
+                        &[t as u64, 0, z0 as u64, y0 as u64, x0 as u64],
+                        &[1, 1, size[0] as u64, size[1] as u64, size[2] as u64],
+                        pixel_type,
+                        true,
+                        &valid,
+                    )?;
+                    check.verifier.chunk_checked();
+                    digest.update(&checked, bps);
+                }
             }
         }
+    }
+    if let Some(check) = check {
+        check
+            .verifier
+            .push(digest.finish(check.image, check.level, t, 0));
     }
     Ok(())
 }

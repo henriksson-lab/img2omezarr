@@ -13,7 +13,8 @@ pub mod store;
 mod writer;
 
 pub use writer::{
-    decode_slice, derived_reason, inspect_ost, write_ost_omezarr, OstImage, Plane, METADATA_FILE,
+    decode_slice, derived_reason, inspect_ost, write_ost_omezarr, write_ost_omezarr_verified,
+    OstImage, Plane, METADATA_FILE,
 };
 
 use rmd::{OstChannel, OstMetadata};

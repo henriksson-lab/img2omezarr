@@ -76,9 +76,19 @@ pub enum ResolutionPolicy {
 }
 
 impl Default for ResolutionPolicy {
+    /// Reuse a source's stored pyramid; generate levels otherwise.
     fn default() -> Self {
-        Self::TargetMinSize(256)
+        Self::ExistingOrTargetMinSize(256)
     }
+}
+
+/// Which reader opens an input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReaderChoice {
+    /// A native reader where there is one (Imaris `.ims`), else Bio-Formats.
+    #[default]
+    Auto,
+    Bioformats,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +144,14 @@ pub struct ConversionSettings {
     /// Where each image's level-0 translation comes from
     /// (`docs/tile-positions.md`).
     pub positions: crate::convert::positions::PositionSettings,
+    /// Chunk levels copied from the source (level 0 and stored pyramid
+    /// levels) like the source stores them, when its chunks are known and of
+    /// a sensible size. Generated levels use the tile/depth settings.
+    pub source_chunks: bool,
+    /// Decode every chunk again after writing it and compare it with the
+    /// source; write a `conversion.json` receipt with digests.
+    pub verify: bool,
+    pub reader: ReaderChoice,
 }
 
 impl Default for ConversionSettings {
@@ -144,7 +162,7 @@ impl Default for ConversionSettings {
             tile_width: 64,
             tile_height: 64,
             chunk_depth: 32,
-            resolution_policy: ResolutionPolicy::TargetMinSize(256),
+            resolution_policy: ResolutionPolicy::default(),
             downsampling: Downsampling::Average,
             compression: CompressionSettings::default(),
             overwrite: false,
@@ -154,6 +172,9 @@ impl Default for ConversionSettings {
                 .map(usize::from)
                 .unwrap_or(1),
             positions: Default::default(),
+            source_chunks: true,
+            verify: false,
+            reader: ReaderChoice::Auto,
         }
     }
 }

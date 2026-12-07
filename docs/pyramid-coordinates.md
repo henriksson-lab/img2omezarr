@@ -5,8 +5,17 @@ factor `f` and level-zero pitch `s`, sample zero is located at
 `level_zero_origin + (f - 1) * s / 2`, and subsequent samples are spaced `f * s`.
 This offset is added to stage placement. Time/channel axes are not shifted.
 Nearest-neighbour downsampling selects the first native sample of each block,
-so it keeps the level-zero origin. Reused source pyramid levels retain the
-previous metadata behavior; their original sampling phase is not inferred.
+so it keeps the level-zero origin.
+
+Reused source pyramid levels (`--source-pyramid reuse`, the default) span the
+same physical extent as level zero: scale = `extent / size` per axis (not a
+rounded integer factor) and translation = the centre of the level's first
+voxel, `extent_min + scale / 2`. A source that records its bounding box
+(Imaris `ExtMin`/`ExtMax`) gives the extent; otherwise it is level zero's,
+`size * pitch` starting half a voxel before level zero's first voxel centre
+(its stage position, when one is known). For an exact 2x reduction this is
+the same location as a generated block mean. The multiscale metadata then
+records `source_coordinate_convention: "extent-voxel-centres-v1 ..."`.
 
 The generated-average metadata includes `generated_coordinate_convention:
 "voxel-centres-v1"`. Level zero and full-block pixel values are unchanged by

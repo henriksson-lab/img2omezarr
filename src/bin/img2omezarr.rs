@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 use img2omezarr::convert::config::{
     CompressionCodec, CompressionSettings, ConversionSettings, ConvertJob, Downsampling,
-    NgffVersion, OutputTarget, ResolutionPolicy, SeriesSelection, UploadTarget,
+    NgffVersion, OutputTarget, ReaderChoice, ResolutionPolicy, SeriesSelection, UploadTarget,
 };
 use img2omezarr::convert::positions::{
     self, GridSpec, GridStep, LengthUnit, PositionSettings, StageAxes,
@@ -216,10 +216,30 @@ struct SettingsArgs {
     tile_height: usize,
     #[arg(long, default_value_t = 32)]
     chunk_depth: usize,
+    /// Generate exactly this many levels (no source pyramid reuse).
     #[arg(long)]
     resolutions: Option<usize>,
-    #[arg(long)]
+    /// Pyramid levels: `reuse` copies the levels a source stores (Imaris
+    /// ResolutionLevels, pyramidal TIFF, ...) and generates only coarser ones
+    /// it lacks; `generate` computes every level from level zero.
+    #[arg(long, value_enum, default_value = "reuse")]
+    source_pyramid: SourcePyramidArg,
+    /// Same as `--source-pyramid reuse` (the default).
+    #[arg(long, hide = true)]
     use_existing_resolutions: bool,
+    /// Do not chunk level zero and stored levels like the source; use
+    /// --tile-width/--tile-height/--chunk-depth everywhere.
+    #[arg(long)]
+    no_source_chunks: bool,
+    /// Decode every chunk again right after writing it and compare it with
+    /// the source; fail on any difference. Writes a `conversion.json`
+    /// receipt with per level/channel sha256 digests into the store.
+    #[arg(long)]
+    verify: bool,
+    /// `auto` uses a native reader where there is one (Imaris .ims HDF5),
+    /// else Bio-Formats; `bioformats` always uses Bio-Formats.
+    #[arg(long, value_enum, default_value = "auto")]
+    reader: ReaderArg,
     #[arg(long, default_value_t = 256)]
     target_min_size: u32,
     #[arg(long, default_value = "zstd")]
@@ -247,6 +267,18 @@ enum NgffArg {
     V05,
     #[value(name = "0.4")]
     V04,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SourcePyramidArg {
+    Reuse,
+    Generate,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ReaderArg {
+    Auto,
+    Bioformats,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -298,10 +330,18 @@ impl SettingsArgs {
             chunk_depth: self.chunk_depth,
             resolution_policy: if let Some(resolutions) = self.resolutions {
                 ResolutionPolicy::ExplicitLevels(resolutions)
-            } else if self.use_existing_resolutions {
+            } else if self.source_pyramid == SourcePyramidArg::Reuse
+                || self.use_existing_resolutions
+            {
                 ResolutionPolicy::ExistingOrTargetMinSize(self.target_min_size)
             } else {
                 ResolutionPolicy::TargetMinSize(self.target_min_size)
+            },
+            source_chunks: !self.no_source_chunks,
+            verify: self.verify,
+            reader: match self.reader {
+                ReaderArg::Auto => ReaderChoice::Auto,
+                ReaderArg::Bioformats => ReaderChoice::Bioformats,
             },
             compression: CompressionSettings {
                 codec: match self.compression {
@@ -498,6 +538,7 @@ fn inspect_report(input: &std::path::Path) -> anyhow::Result<InspectReport> {
         return inspect_ost_report(input);
     }
     let mut source = img2omezarr::convert::reader::BioformatsImageSource::open(input)?;
+    eprintln!("reader: {}", source.reader_name());
     let series_count = source.series_count();
     let mut series = Vec::with_capacity(series_count);
     let ome_metadata = source.ome_metadata();

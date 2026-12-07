@@ -181,6 +181,7 @@ pub fn well_attributes(version: NgffVersion, images: &[HcsImagePath]) -> Value {
 }
 
 #[cfg(feature = "core-bioformats")]
+#[allow(clippy::too_many_arguments)]
 pub fn series_attributes(
     settings: &ConversionSettings,
     series_index: usize,
@@ -191,32 +192,47 @@ pub fn series_attributes(
     placement: Option<&Placement>,
     channel_windows: Option<&[ChannelWindow]>,
 ) -> Value {
+    series_attributes_with_source(
+        settings,
+        series_index,
+        meta,
+        ome,
+        axes,
+        levels,
+        placement,
+        channel_windows,
+        None,
+    )
+}
+
+/// [`series_attributes`] for a source that records its physical bounding
+/// box (`extent`): every level spans it.
+///
+/// Level zero's pitch is the OME physical size (for a source with an extent,
+/// `extent / size`). Stored source levels span the same extent as level zero:
+/// scale `extent / size`, and translation the centre of the first voxel,
+/// `extent_min + scale / 2`. Without a recorded extent it is level zero's,
+/// `size * pitch` starting half a voxel before its first voxel centre.
+/// Generated block averages locate sample zero at the centre of its
+/// level-zero averaging block. Stage placement moves the whole pyramid.
+#[cfg(feature = "core-bioformats")]
+#[allow(clippy::too_many_arguments)]
+pub fn series_attributes_with_source(
+    settings: &ConversionSettings,
+    series_index: usize,
+    meta: &ImageMetadata,
+    ome: Option<&OmeMetadata>,
+    axes: &[Axis],
+    levels: &[ResolutionLevel],
+    placement: Option<&Placement>,
+    channel_windows: Option<&[ChannelWindow]>,
+    extent: Option<crate::convert::reader::PhysicalExtent>,
+) -> Value {
     let image = ome.and_then(|ome| ome.images.get(series_index));
-    // Stage placement locates level zero. Generated block averages additionally
-    // locate sample zero at the centre of its level-zero averaging block.
-    // Reused source levels have an unknown sampling phase: do not guess it.
-    let translation = placement
-        .and_then(|placement| placement.translation)
-        .map(|zyx| {
-            axes.iter()
-                .map(|axis| match axis.name.as_str() {
-                    "z" => zyx[0],
-                    "y" => zyx[1],
-                    "x" => zyx[2],
-                    _ => 0.0,
-                })
-                .collect::<Vec<_>>()
-        });
     let calibrated = spatial_sizes_calibrated(image);
     let time_increment = image
         .and_then(|image| image.time_increment)
         .filter(|step| step.is_finite() && *step > 0.0);
-    // Incucyte's stored levels resize the full extent, including 65 -> 33
-    // rows at the last level. An integer rounded factor miscalibrates Y.
-    let incucyte = meta
-        .series_metadata
-        .get("reader")
-        .is_some_and(|value| value.to_string() == "IncucyteReader");
     let axes_json: Vec<Value> = axes
         .iter()
         .map(|axis| {
@@ -238,57 +254,80 @@ pub fn series_attributes(
         })
         .collect();
 
+    let pitch_zyx = [
+        physical_size(image, meta, PhysicalAxis::Z),
+        physical_size(image, meta, PhysicalAxis::Y),
+        physical_size(image, meta, PhysicalAxis::X),
+    ];
+    let base_zyx = levels
+        .first()
+        .map(|level| [level.size_z, level.size_y, level.size_x])
+        .unwrap_or([1; 3])
+        .map(|size| size.max(1));
+    let staged = placement.and_then(|placement| placement.translation);
+    // The bounding box edges, `(min, length)` per spatial axis.
+    let bounds: [(f64, f64); 3] = std::array::from_fn(|axis| match (staged, extent) {
+        (None, Some(extent)) => (
+            extent.min_zyx[axis],
+            extent.max_zyx[axis] - extent.min_zyx[axis],
+        ),
+        _ => (
+            staged.map_or(0.0, |zyx| zyx[axis]) - 0.5 * pitch_zyx[axis],
+            pitch_zyx[axis] * base_zyx[axis] as f64,
+        ),
+    });
+    // Level zero's first voxel centre.
+    let origin_zyx: [f64; 3] = std::array::from_fn(|axis| match (staged, extent) {
+        (Some(zyx), _) => zyx[axis],
+        (None, Some(_)) => bounds[axis].0 + 0.5 * pitch_zyx[axis],
+        (None, None) => 0.0,
+    });
+    let spatial_axis = |name: &str| match name {
+        "z" => Some(0),
+        "y" => Some(1),
+        "x" => Some(2),
+        _ => None,
+    };
+
     let datasets: Vec<Value> = levels
         .iter()
         .map(|level| {
-            let scale = axes
-                .iter()
-                .map(|axis| match axis.name.as_str() {
-                    "t" => time_increment.unwrap_or(1.0),
-                    "x" if incucyte
-                        && matches!(
-                            level.source,
-                            crate::convert::planner::ResolutionSource::Source(_)
-                        ) =>
-                    {
-                        physical_size(image, meta, PhysicalAxis::X) * meta.size_x as f64
-                            / level.size_x.max(1) as f64
-                    }
-                    "y" if incucyte
-                        && matches!(
-                            level.source,
-                            crate::convert::planner::ResolutionSource::Source(_)
-                        ) =>
-                    {
-                        physical_size(image, meta, PhysicalAxis::Y) * meta.size_y as f64
-                            / level.size_y.max(1) as f64
-                    }
-                    "x" => physical_size(image, meta, PhysicalAxis::X) * f64::from(level.scale_x),
-                    "y" => physical_size(image, meta, PhysicalAxis::Y) * f64::from(level.scale_y),
-                    "z" => physical_size(image, meta, PhysicalAxis::Z) * f64::from(level.scale_z),
-                    _ => 1.0,
-                })
-                .collect::<Vec<_>>();
-            let mut transforms = vec![json!({ "type": "scale", "scale": scale })];
-            let mut level_translation =
-                translation.clone().unwrap_or_else(|| vec![0.0; axes.len()]);
-            if settings.downsampling == crate::convert::config::Downsampling::Average
-                && matches!(
-                    level.source,
-                    crate::convert::planner::ResolutionSource::Generated
-                )
-            {
-                for (index, axis) in axes.iter().enumerate() {
-                    let (factor, pitch) = match axis.name.as_str() {
-                        "x" => (level.scale_x, physical_size(image, meta, PhysicalAxis::X)),
-                        "y" => (level.scale_y, physical_size(image, meta, PhysicalAxis::Y)),
-                        "z" => (level.scale_z, physical_size(image, meta, PhysicalAxis::Z)),
-                        _ => continue,
+            let size_zyx = [level.size_z, level.size_y, level.size_x].map(|size| size.max(1));
+            let factor_zyx = [level.scale_z, level.scale_y, level.scale_x];
+            let stored = matches!(
+                level.source,
+                crate::convert::planner::ResolutionSource::Source(_)
+            ) && size_zyx != base_zyx;
+            let averaged = settings.downsampling == crate::convert::config::Downsampling::Average;
+            let mut scale = Vec::with_capacity(axes.len());
+            let mut level_translation = Vec::with_capacity(axes.len());
+            for axis in axes {
+                let Some(spatial) = spatial_axis(axis.name.as_str()) else {
+                    scale.push(if axis.name.as_str() == "t" {
+                        time_increment.unwrap_or(1.0)
+                    } else {
+                        1.0
+                    });
+                    level_translation.push(0.0);
+                    continue;
+                };
+                if stored {
+                    let step = bounds[spatial].1 / size_zyx[spatial] as f64;
+                    scale.push(step);
+                    level_translation.push(bounds[spatial].0 + 0.5 * step);
+                } else {
+                    let factor = f64::from(factor_zyx[spatial]);
+                    scale.push(pitch_zyx[spatial] * factor);
+                    let phase = if averaged {
+                        (factor - 1.0) * pitch_zyx[spatial] / 2.0
+                    } else {
+                        0.0
                     };
-                    level_translation[index] += (f64::from(factor) - 1.0) * pitch / 2.0;
+                    level_translation.push(origin_zyx[spatial] + phase);
                 }
             }
-            if translation.is_some() || level_translation.iter().any(|value| *value != 0.0) {
+            let mut transforms = vec![json!({ "type": "scale", "scale": scale })];
+            if staged.is_some() || level_translation.iter().any(|value| *value != 0.0) {
                 transforms.push(json!({ "type": "translation", "translation": level_translation }));
             }
             json!({
@@ -351,7 +390,10 @@ pub fn series_attributes(
         if let Some(metadata) = metadata.as_object_mut() {
             metadata.remove("generated_coordinate_convention");
             metadata.remove("edge_policy");
-            metadata.insert("source_coordinate_convention".into(), json!("unspecified"));
+            metadata.insert(
+                "source_coordinate_convention".into(),
+                json!("extent-voxel-centres-v1: scale = extent / size, translation = first voxel centre"),
+            );
         }
     }
 
@@ -498,7 +540,16 @@ fn omero_metadata(
             let label = channel
                 .and_then(|channel| channel.name.clone())
                 .unwrap_or_else(|| format!("Channel {c}"));
-            let color = default_channel_color(c);
+            let source_color = channel.and_then(|channel| channel.color).map(|rgba| {
+                let rgba = rgba as u32;
+                format!(
+                    "{:02X}{:02X}{:02X}",
+                    rgba >> 24,
+                    (rgba >> 16) & 0xFF,
+                    (rgba >> 8) & 0xFF
+                )
+            });
+            let color = source_color.unwrap_or_else(|| default_channel_color(c).to_string());
             let window = channel_windows
                 .and_then(|windows| windows.get(c))
                 .copied()
